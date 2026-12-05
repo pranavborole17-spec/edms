@@ -40,9 +40,10 @@ populates the app so it isn't empty on first look:
 - 30 endpoints across 11 public APIs (JSONPlaceholder, httpbin, Postman
   Echo, Open-Meteo, PokeAPI and others), each with its recorded run data
   (request, response, headers, status code, timing), history and tags
-- 4 themed Collections
-- 4 RepoViews (one per Collection) plus one combined by tag, with Index
-  Tables
+- 7 Collections: 4 API-themed groups plus focused error, query-parameter and
+  write-method subsets
+- 7 RepoViews (one per Collection) plus one combined by tag, with Index
+  Tables; the focused views make it easy to inspect and test those subsets
 - 3 WebViews with front pages
 
 The runs are **recorded**: they were captured once and are committed in

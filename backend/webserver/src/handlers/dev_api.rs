@@ -247,6 +247,315 @@ pub async fn api_collections(State(state): State<AppState>, body: Bytes) -> (Sta
     handle(&state, Route::Collections, &body)
 }
 
+// ── Single EQP retrieval API ─────────────────────────────────────────────
+
+#[derive(Debug)]
+pub enum SeqpMode {
+    CollectionEndpoint,
+    CollectionTag,
+    HistoryEndpoint,
+}
+
+#[derive(Debug)]
+pub struct SeqpValidated {
+    pub mode: SeqpMode,
+    pub payload: Map<String, Value>,
+}
+
+pub fn validate_seqp(raw: &[u8]) -> Result<SeqpValidated, ApiError> {
+    let body: Value = serde_json::from_slice(raw)
+        .map_err(|e| err(ApiStatus::InvalidRequest, format!("the body is not valid JSON: {e}")))?;
+    let Value::Object(mut obj) = body else {
+        return Err(err(ApiStatus::InvalidRequest, "the body must be a JSON object"));
+    };
+
+    let collection = opt_str(&obj, "collection")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let endpoint = opt_str(&obj, "endpoint")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let tag = opt_str(&obj, "eqp-tag")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let history = opt_str(&obj, "history")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    if obj.contains_key("collection") && collection.is_none() {
+        return Err(err(ApiStatus::MissingParam, "'collection' must not be empty"));
+    }
+    if obj.contains_key("endpoint") && endpoint.is_none() {
+        return Err(err(ApiStatus::MissingParam, "'endpoint' must not be empty"));
+    }
+    if obj.contains_key("eqp-tag") && tag.is_none() {
+        return Err(err(ApiStatus::MissingParam, "'eqp-tag' must not be empty"));
+    }
+    if obj.contains_key("history") && history.is_none() {
+        return Err(err(ApiStatus::MissingParam, "'history' must not be empty"));
+    }
+
+    let ce = collection.is_some() && endpoint.is_some();
+    let ct = collection.is_some() && tag.is_some();
+    let he = history.is_some() && endpoint.is_some();
+    let mode_count = ce as u8 + ct as u8 + he as u8;
+    if mode_count != 1 {
+        if mode_count > 1 {
+            return Err(err(ApiStatus::InvalidParam, "only one retrieval mode may be supplied"));
+        }
+        return Err(err(ApiStatus::MissingParam, "supply collection+endpoint, collection+eqp-tag, or history+endpoint"));
+    }
+
+    let mode = if ce {
+        obj.insert("collection".into(), json!(collection.as_deref().unwrap_or_default()));
+        obj.insert("endpoint".into(), json!(endpoint.as_deref().unwrap_or_default()));
+        SeqpMode::CollectionEndpoint
+    } else if ct {
+        obj.insert("collection".into(), json!(collection.as_deref().unwrap_or_default()));
+        obj.insert("eqp-tag".into(), json!(tag.as_deref().unwrap_or_default()));
+        SeqpMode::CollectionTag
+    } else {
+        obj.insert("history".into(), json!(history.as_deref().unwrap_or_default()));
+        obj.insert("endpoint".into(), json!(endpoint.as_deref().unwrap_or_default()));
+        SeqpMode::HistoryEndpoint
+    };
+    Ok(SeqpValidated { mode, payload: obj })
+}
+
+/// POST /hashedtokens/edms/api/seqp/
+pub async fn api_seqp(State(state): State<AppState>, body: Bytes) -> (StatusCode, Json<Value>) {
+    let SeqpValidated { mode, mut payload } = match validate_seqp(&body) {
+        Ok(v) => v,
+        Err(e) => return rejection(e),
+    };
+
+    let task = match mode {
+        SeqpMode::CollectionTag => "api_seqp_lookup_tag",
+        SeqpMode::CollectionEndpoint | SeqpMode::HistoryEndpoint => "api_seqp_retrieve",
+    };
+    let job_id = state.jobs.create("api_seqp", None, payload.get("collection").or_else(|| payload.get("history")).and_then(Value::as_str));
+    payload.insert("job_id".into(), json!(job_id));
+    payload.insert("db_path".into(), json!(state.db_path.display().to_string()));
+    payload.insert("storage_root".into(), json!(state.storage_root.display().to_string()));
+
+    if !crate::ipc::spawn_child(task, Value::Object(payload), 3000) {
+        let _ = state.jobs.fail(&job_id, "couldn't start the compute process".to_string());
+        return rejection(err(ApiStatus::ComputeUnavailable, "couldn't start the compute process (is edms-child built?)"));
+    }
+
+    let jobs = state.jobs.clone();
+    let events = state.events_tx.clone();
+    let id = job_id.clone();
+    tokio::spawn(async move {
+        close_if_stalled(&jobs, &events, &id, STALL_AFTER).await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "transaction_id": job_id,
+            "result_route": "/jobs/",
+            "mode": match mode {
+                SeqpMode::CollectionEndpoint => "collection_endpoint",
+                SeqpMode::CollectionTag => "collection_tag",
+                SeqpMode::HistoryEndpoint => "history_endpoint",
+            }
+        })),
+    )
+}
+
+fn seqp_job_id(callback: &IpcCallback) -> Option<String> {
+    callback.result.get("job_id").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Tag lookup callback: spawn exactly one retrieve process for each returned endpoint.
+pub fn seqp_finish_lookup(state: &AppState, callback: &IpcCallback) -> bool {
+    let jobs = &state.jobs;
+    let events = &state.events_tx;
+    let Some(id) = seqp_job_id(callback) else { return false };
+    if callback.task != "api_seqp_lookup_tag" { return false };
+    let Some(job) = jobs.get(&id) else { return false };
+    if job.status != JobStatus::Running { return true };
+
+    if callback.success == false {
+        deliver(jobs, events, &id, failure(ApiStatus::InternalError, callback.error.clone().unwrap_or_else(|| "tag lookup failed".into())));
+        return true;
+    }
+    if callback.result.get("ok").and_then(Value::as_bool) == Some(false) {
+        let detail = callback.result.get("detail").and_then(Value::as_str).unwrap_or("tag lookup failed").to_string();
+        deliver(jobs, events, &id, failure(ApiStatus::InvalidParam, detail));
+        return true;
+    }
+
+    let endpoints = callback.result.get("endpoints").and_then(Value::as_array).cloned().unwrap_or_default();
+    let endpoint_strings: Vec<String> = endpoints.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    if endpoint_strings.is_empty() {
+        deliver(jobs, events, &id, failure(ApiStatus::InvalidParam, "EQP tag has no matching endpoints"));
+        return true;
+    }
+
+    let collection = job.name.clone().unwrap_or_default();
+    let context = json!({
+        "collection": collection,
+        "pending": endpoint_strings.len(),
+        "retrievals": [],
+        "failures": [],
+        "db_path": state.db_path.display().to_string(),
+        "storage_root": state.storage_root.display().to_string()
+    });
+    jobs.set_context(&id, context);
+
+    for endpoint in endpoint_strings {
+        let payload = json!({
+            "job_id": id,
+            "collection": collection,
+            "endpoint": endpoint,
+            "db_path": state.db_path.display().to_string(),
+            "storage_root": state.storage_root.display().to_string()
+        });
+        if !crate::ipc::spawn_child("api_seqp_retrieve", payload, 3000) {
+            seqp_record_partial(state, &id, &endpoint, "couldn't start the endpoint compute process");
+        }
+    }
+    true
+}
+
+fn seqp_take_context(jobs: &JobTable, id: &str) -> Option<Value> {
+    jobs.take_context(id)
+}
+
+fn seqp_record_partial(state: &AppState, id: &str, endpoint: &str, detail: &str) {
+    let mut context = seqp_take_context(&state.jobs, id).unwrap_or_else(|| json!({"pending":0,"retrievals":[],"failures":[]}));
+    let pending = context["pending"].as_u64().unwrap_or(0).saturating_sub(1);
+    let failures = context["failures"].as_array().cloned().unwrap_or_default();
+    let mut failures = failures;
+    failures.push(json!({"endpoint": endpoint, "detail": detail}));
+    if let Some(obj) = context.as_object_mut() {
+        obj.insert("pending".into(), json!(pending));
+        obj.insert("failures".into(), json!(failures));
+    }
+    seqp_finish_tag_if_done(state, id, context);
+}
+
+fn seqp_finish_tag_if_done(state: &AppState, id: &str, context: Value) {
+    let pending = context["pending"].as_u64().unwrap_or(0);
+    if pending != 0 {
+        state.jobs.set_context(id, context);
+        return;
+    }
+
+    let retrievals = context["retrievals"].as_array().cloned().unwrap_or_default();
+    let failures = context["failures"].as_array().cloned().unwrap_or_default();
+    let mut combined = Vec::<Value>::new();
+    let mut count = 0usize;
+    let mut numbered = serde_json::Map::<String, Value>::new();
+    for retrieval in retrievals {
+        if let Some(qps) = retrieval.get("qps").and_then(Value::as_array) {
+            for qp in qps {
+                count += 1;
+                combined.push(qp.clone());
+                numbered.insert(count.to_string(), qp.clone());
+            }
+        }
+    }
+
+    let mut out = json!({
+        "ok": failures.is_empty(),
+        "count": count,
+        "qps": combined
+    });
+    if let Some(obj) = out.as_object_mut() {
+        obj.extend(numbered);
+        if !failures.is_empty() {
+            obj.insert("status".into(), json!({"code":109,"name":"INTERNAL_ERROR","message":"one or more endpoint retrievals failed"}));
+            obj.insert("failures".into(), json!(failures));
+        }
+    }
+    seqp_deliver_raw(state, id, out);
+}
+
+fn seqp_deliver_raw(state: &AppState, id: &str, result: Value) {
+    if let Some(job) = state.jobs.complete(id, result.clone()) {
+        let _ = state.events_tx.send(ServerEvent::DevApiResult {
+            transaction_id: job.id,
+            op: job.op,
+            result,
+        });
+    }
+}
+
+/// Callback from one endpoint retrieval. Direct retrievals complete the job;
+/// tag retrievals update and possibly finish the coordinated aggregate.
+pub fn seqp_finish_retrieve(state: &AppState, callback: &IpcCallback) -> bool {
+    let Some(id) = seqp_job_id(callback) else { return false };
+    if callback.task != "api_seqp_retrieve" { return false };
+
+    if let Some(context) = state.jobs.take_context(&id) {
+        // Tag coordinator context
+        let mut context = context;
+        let pending = context["pending"].as_u64().unwrap_or(0).saturating_sub(1);
+        if callback.success && callback.result.get("ok").and_then(Value::as_bool) == Some(true) {
+            let mut retrievals = context["retrievals"].as_array().cloned().unwrap_or_default();
+            retrievals.push(callback.result.clone());
+            if let Some(obj) = context.as_object_mut() {
+                obj.insert("retrievals".into(), json!(retrievals));
+                obj.insert("pending".into(), json!(pending));
+            }
+        } else {
+            let mut failures = context["failures"].as_array().cloned().unwrap_or_default();
+            let detail = callback.error.clone()
+                .or_else(|| callback.result.get("detail").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "endpoint retrieval failed".into());
+            let endpoint = callback.result.get("endpoint").and_then(Value::as_str).unwrap_or("unknown");
+            failures.push(json!({"endpoint": endpoint, "detail": detail}));
+            if let Some(obj) = context.as_object_mut() {
+                obj.insert("failures".into(), json!(failures));
+                obj.insert("pending".into(), json!(pending));
+            }
+        }
+        seqp_finish_tag_if_done(state, &id, context);
+        return true;
+    }
+
+    if callback.success {
+        if callback.result.get("ok").and_then(Value::as_bool) == Some(true) {
+            seqp_deliver_raw(state, &id, callback.result.clone());
+        } else {
+            let detail = callback.result.get("detail").and_then(Value::as_str).unwrap_or("retrieval failed").to_string();
+            let status = callback.result.get("status").and_then(|v| v.get("code")).and_then(Value::as_i64).unwrap_or(103);
+            let api_status = ApiStatus::from_code(status as i16).unwrap_or(ApiStatus::InvalidParam);
+            deliver(&state.jobs, &state.events_tx, &id, failure(api_status, detail));
+        }
+    } else {
+        deliver(&state.jobs, &state.events_tx, &id, failure(ApiStatus::InternalError, callback.error.clone().unwrap_or_else(|| "compute retrieval failed".into())));
+    }
+    true
+}
+
+pub fn seqp_fail_callback(state: &AppState, callback: &IpcCallback) -> bool {
+    match callback.task.as_str() {
+        "api_seqp_lookup_tag" => {
+            let Some(id) = seqp_job_id(callback) else { return false };
+            let detail = callback.error.clone().unwrap_or_else(|| "tag lookup compute failed".into());
+            deliver(&state.jobs, &state.events_tx, &id, failure(ApiStatus::InternalError, detail));
+            true
+        }
+        "api_seqp_retrieve" => {
+            let Some(id) = seqp_job_id(callback) else { return false };
+            let detail = callback.error.clone().unwrap_or_else(|| "endpoint compute failed".into());
+            if let Some(mut context) = state.jobs.take_context(&id) {
+                let pending = context["pending"].as_u64().unwrap_or(0).saturating_sub(1);
+                let mut failures = context["failures"].as_array().cloned().unwrap_or_default();
+                let endpoint = callback.result.get("endpoint").and_then(Value::as_str).unwrap_or("unknown");
+                failures.push(json!({"endpoint": endpoint, "detail": detail}));
+                if let Some(obj) = context.as_object_mut() {
+                    obj.insert("pending".into(), json!(pending));
+                    obj.insert("failures".into(), json!(failures));
+                }
+                seqp_finish_tag_if_done(state, &id, context);
+                true
+            } else {
+                deliver(&state.jobs, &state.events_tx, &id, failure(ApiStatus::InternalError, detail));
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
 fn rejection(e: ApiError) -> (StatusCode, Json<Value>) {
     let http = e.status.http_status().and_then(|c| StatusCode::from_u16(c).ok());
     (
@@ -461,6 +770,32 @@ mod tests {
 
     fn collections(body: Value) -> Result<Validated, ApiError> {
         validate(Route::Collections, body.to_string().as_bytes())
+    }
+
+    fn seqp_code(r: Result<SeqpValidated, ApiError>) -> i16 {
+        r.err().expect("expected a rejection").status.code()
+    }
+
+    #[test]
+    fn seqp_accepts_the_three_supported_modes() {
+        let ce = validate_seqp(br#"{"collection":"Weather APIs","endpoint":"/air-quality"}"#).unwrap();
+        assert!(matches!(ce.mode, SeqpMode::CollectionEndpoint));
+
+        let ct = validate_seqp(br#"{"collection":"Weather APIs","eqp-tag":"weather"}"#).unwrap();
+        assert!(matches!(ct.mode, SeqpMode::CollectionTag));
+
+        let he = validate_seqp(br#"{"history":"1","endpoint":"/air-quality"}"#).unwrap();
+        assert!(matches!(he.mode, SeqpMode::HistoryEndpoint));
+    }
+
+    #[test]
+    fn seqp_rejects_invalid_incomplete_and_mixed_modes() {
+        assert_eq!(seqp_code(validate_seqp(b"not json")), 100);
+        assert_eq!(seqp_code(validate_seqp(b"{}")), 101);
+        assert_eq!(seqp_code(validate_seqp(br#"{"collection":"" ,"endpoint":"/x"}"#)), 101);
+        assert_eq!(seqp_code(validate_seqp(br#"{"collection":"c","eqp-tag":""}"#)), 101);
+        assert_eq!(seqp_code(validate_seqp(br#"{"collection":"c","endpoint":"/x","eqp-tag":"tag"}"#)), 103);
+        assert_eq!(seqp_code(validate_seqp(br#"{"collection":"c","history":"1","endpoint":"/x"}"#)), 103);
     }
 
     #[test]

@@ -2,3 +2,4 @@
 //! crate::api_status, shared with the webserver routes.
 
 pub mod history;
+pub mod retrieval;

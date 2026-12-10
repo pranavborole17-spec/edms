@@ -25,6 +25,9 @@ pub async fn ipc_callback(
         if let Some(ref err) = callback.error {
             error!("[callback] task='{}' failed: {}", callback.task, err);
         }
+        if crate::handlers::dev_api::seqp_fail_callback(&state, &callback) {
+            return Json(json!({ "status": "error_noted" }));
+        }
         // A dev API call closes with its own code over its own socket;
         // anything else with a job is an Import/Export job: fail it too.
         if !crate::handlers::dev_api::fail_from_callback(&state.jobs, &state.events_tx, &callback) {
@@ -53,6 +56,14 @@ pub async fn ipc_callback(
         "api_history_test" | "api_collections_test_and_insert" | "api_collections_insert" => {
             crate::handlers::dev_api::finish_from_callback(&state.jobs, &state.events_tx, &callback);
             crate::handlers::dev_api::announce(&state, &callback);
+        }
+        "api_seqp_lookup_tag" => {
+            if crate::handlers::dev_api::seqp_finish_lookup(&state, &callback) {
+                // Lookup is coordinated by the SEQP handler.
+            }
+        }
+        "api_seqp_retrieve" => {
+            crate::handlers::dev_api::seqp_finish_retrieve(&state, &callback);
         }
         "view_io_progress"         => crate::handlers::jobs::progress_from_callback(&state, &callback),
         "view_takeout"             => crate::handlers::jobs::complete_from_callback(&state, &callback),

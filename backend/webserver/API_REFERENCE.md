@@ -2,6 +2,22 @@
 
 Base URL: `http://localhost:3000` (same whether running via `cargo run` or Docker).
 
+## Single EQP retrieval
+
+`POST /hashedtokens/edms/api/seqp/` retrieves one endpoint's stored QPs.
+
+Supported modes:
+
+- Collection + endpoint: `{"collection":"Weather APIs","endpoint":"/air-quality"}`
+- Collection + EQP tag: `{"collection":"Weather APIs","eqp-tag":"weather"}`
+- History + endpoint: `{"history":"1","endpoint":"/air-quality"}`
+
+The route follows the existing Dev API convention: it answers `202` with a
+`transaction_id`. The final result is delivered on `/hashedtokens/edms/api/ws`
+and remains available through `/jobs/:id`. Tag lookup uses one Compute
+operation to find matching endpoint strings, then starts one separate Compute
+retrieval operation per endpoint.
+
 ---
 
 ## Running it

@@ -380,6 +380,26 @@ async fn dispatch(task: &str, payload: Value) -> (bool, Value, Option<String>) {
 
         "run_test" => run(payload, |p: RunTestRequest| run_test_inner(p)).await,
 
+        "api_seqp_retrieve" => {
+            let job_id = payload.get("job_id").cloned();
+            let endpoint = payload.get("endpoint").cloned();
+            let collection = payload.get("collection").cloned();
+            let history = payload.get("history").cloned();
+            let mut result = compute::devapi::retrieval::retrieve(payload);
+            if let Some(job_id) = job_id { result["job_id"] = job_id; }
+            if let Some(endpoint) = endpoint { result["endpoint"] = endpoint; }
+            if let Some(collection) = collection { result["collection"] = collection; }
+            if let Some(history) = history { result["history"] = history; }
+            (true, result, None)
+        }
+
+        "api_seqp_lookup_tag" => {
+            let job_id = payload.get("job_id").cloned();
+            let mut result = compute::devapi::retrieval::lookup_tag(payload);
+            if let Some(job_id) = job_id { result["job_id"] = job_id; }
+            (true, result, None)
+        }
+
         // Dev API, collections: the result is an `ApiResult` (plus `job_id`).
         // A failure is reported inside it, with its own status code, so the
         // callback itself is always a success.

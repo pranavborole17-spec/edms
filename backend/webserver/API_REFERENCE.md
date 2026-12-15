@@ -10,7 +10,10 @@ Supported modes:
 
 - Collection + endpoint: `{"collection":"Weather APIs","endpoint":"/air-quality"}`
 - Collection + EQP tag: `{"collection":"Weather APIs","eqp-tag":"weather"}`
-- History + endpoint: `{"history":"1","endpoint":"/air-quality"}`
+- History + endpoint by endpoint ID:
+  `{"history":"E0001-AAA","endpoint":"/air-quality"}`
+- History + endpoint by numeric History row ID:
+  `{"history":"1","endpoint":"/air-quality"}`
 
 The route follows the existing Dev API convention: it answers `202` with a
 `transaction_id`. The final result is delivered on `/hashedtokens/edms/api/ws`

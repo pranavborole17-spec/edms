@@ -129,6 +129,8 @@ fn retrieve_history_endpoint(db_path: &str, root: &Path, history: &str, endpoint
     let queries = QueryMap::load();
     let mut history_ids: Vec<String> = Vec::new();
 
+    // The History UI identifies a card by endpoint_id. The history table also
+    // has an integer id for one individual row, so accept both as identifiers.
     if let Ok(n) = history.parse::<i64>() {
         history_ids = core.cproc(
             "SELECT DISTINCT endpoint_id FROM history WHERE id = ?",
@@ -138,20 +140,10 @@ fn retrieve_history_endpoint(db_path: &str, root: &Path, history: &str, endpoint
     }
     if history_ids.is_empty() {
         history_ids = core.cproc(
-            "SELECT DISTINCT endpoint_id FROM history WHERE endpoint_id = ? OR base_url = ?",
-            &[&history, &history],
+            "SELECT DISTINCT endpoint_id FROM history WHERE endpoint_id = ?",
+            &[&history],
             |row| row.get(0),
         ).map_err(|e| (109, "INTERNAL_ERROR".into(), format!("can't read history: {e:?}")))?;
-    }
-    if history_ids.is_empty() {
-        let q = queries.get_endpoint_query("E3").ok_or((109, "INTERNAL_ERROR".into(), "query E3 is missing".into()))?;
-        let rows: Vec<(String, String)> = core.cproc(q, &[], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|e| (109, "INTERNAL_ERROR".into(), format!("can't read endpoints: {e:?}")))?;
-        for (eid, endpoint_str) in rows {
-            if endpoint_str == history || edms::base_url::base_url_of(&endpoint_str).as_deref() == Some(history) {
-                history_ids.push(eid);
-            }
-        }
     }
     if history_ids.is_empty() {
         return Err((103, "INVALID_PARAM".into(), format!("History '{history}' does not exist")));
@@ -314,6 +306,84 @@ mod tests {
                 &[&eid, &n, &response_path.to_string_lossy().as_ref()],
             ).unwrap();
         }
+    }
+
+    fn add_history(s: &Scratch, eid: &str) -> i64 {
+        let core = EdmsCore::new(&s.db);
+        core.connect().unwrap();
+        core.proc(
+            "INSERT INTO history (endpoint_id, action, details, base_url) VALUES (?, 'test', 'mock history', 'https://api.example.test')",
+            &[&eid],
+        ).unwrap();
+        let ids: Vec<i64> = core.cproc(
+            "SELECT id FROM history WHERE endpoint_id = ? ORDER BY id DESC LIMIT 1",
+            &[&eid],
+            |row| row.get(0),
+        ).unwrap();
+        ids[0]
+    }
+
+    #[test]
+    fn history_endpoint_id_returns_qps_for_the_history_card() {
+        let s = scratch();
+        add_endpoint(&s, "E0001-AAA", "https://api.example.test/air-quality", &[]);
+        add_qps(&s, "E0001-AAA", 2);
+        add_history(&s, "E0001-AAA");
+
+        let result = retrieve(json!({
+            "history": "E0001-AAA",
+            "endpoint": "/air-quality",
+            "db_path": s.db,
+            "storage_root": s.root
+        }));
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["qps"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn history_numeric_row_id_returns_the_matching_endpoint_qps() {
+        let s = scratch();
+        add_endpoint(&s, "E0001-AAA", "https://api.example.test/air-quality", &[]);
+        add_qps(&s, "E0001-AAA", 1);
+        let history_id = add_history(&s, "E0001-AAA");
+
+        let result = retrieve(json!({
+            "history": history_id.to_string(),
+            "endpoint": "/air-quality",
+            "db_path": s.db,
+            "storage_root": s.root
+        }));
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["count"], 1);
+    }
+
+    #[test]
+    fn missing_history_or_endpoint_returns_an_error() {
+        let s = scratch();
+        add_endpoint(&s, "E0001-AAA", "/air-quality", &[]);
+        add_qps(&s, "E0001-AAA", 1);
+        add_history(&s, "E0001-AAA");
+
+        let missing_history = retrieve(json!({
+            "history": "missing-history",
+            "endpoint": "/air-quality",
+            "db_path": s.db,
+            "storage_root": s.root
+        }));
+        assert_eq!(missing_history["ok"], false);
+        assert_eq!(missing_history["status"]["code"], 103);
+
+        let missing_endpoint = retrieve(json!({
+            "history": "E0001-AAA",
+            "endpoint": "/missing",
+            "db_path": s.db,
+            "storage_root": s.root
+        }));
+        assert_eq!(missing_endpoint["ok"], false);
+        assert_eq!(missing_endpoint["status"]["code"], 103);
     }
 
     #[test]
